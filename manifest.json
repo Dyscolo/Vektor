@@ -1,0 +1,29 @@
+{
+  "name": "Vektor",
+  "short_name": "Vektor",
+  "description": "Entrenamiento de fuerza inteligente, progresión por variante y control nutricional diario.",
+  "id": "./",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "portrait",
+  "background_color": "#0B0F19",
+  "theme_color": "#0B0F19",
+  "lang": "es",
+  "categories": ["fitness", "health", "lifestyle"],
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' rx='112' fill='%230B0F19'/%3E%3Cpath d='M124 128L256 396L388 128H326L256 276L186 128H124Z' fill='%2338BDF8'/%3E%3Cpath d='M224 128L256 196L288 128H224Z' fill='%2310B981'/%3E%3C/svg%3E",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 512 512'%3E%3Crect width='512' height='512' fill='%230B0F19'/%3E%3Cpath d='M148 152L256 376L364 152H312L256 272L200 152H148Z' fill='%2338BDF8'/%3E%3Cpath d='M230 152L256 206L282 152H230Z' fill='%2310B981'/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "maskable"
+    }
+  ]
+}
