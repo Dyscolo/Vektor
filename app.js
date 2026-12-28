@@ -5,7 +5,13 @@
      CONSTANTES Y UTILIDADES BASE
      ========================================================================= */
   var STORAGE_KEY = "vektor_state_v1";
-  var FIREBASE_SDK_VERSION = "10.12.2";
+  var SUPABASE_SDK_VERSION = "2.121.0";
+  var SUPABASE_SDK_URL = "https://cdn.jsdelivr.net/npm/@supabase/supabase-js@" + SUPABASE_SDK_VERSION + "/dist/umd/supabase.min.js";
+  var SUPABASE_DEFAULT_CONFIG = {
+    url: "https://zuoktrznykiziwrbuvew.supabase.co",
+    publishableKey: "sb_publishable_wpwDHk7M2_IpRaA7gYxyPA_ttMxBKL6"
+  };
+  var SUPABASE_STATE_TABLE = "vektor_states";
   var GEMINI_PROMPT_TEMPLATE = [
     "Analiza esta comida (foto o descripción) con criterio nutricional realista y enfoque en control de colesterol LDL.",
     "Devuelve ÚNICAMENTE un bloque JSON válido con estas claves exactas (números sin unidades):",
@@ -159,22 +165,75 @@
   }
 
   /* =========================================================================
-     MÓDULO DESACOPLADO DE SINCRONIZACIÓN FIREBASE FIRESTORE (OPCIONAL)
+     MÓDULO DESACOPLADO DE SINCRONIZACIÓN SUPABASE (AUTH + POSTGRES RLS)
      ========================================================================= */
-  var FirebaseSync = (function () {
+  var SupabaseSync = (function () {
     var status = "local"; // local | syncing | synced | offline | error
-    var statusDetail = "Guardado en este dispositivo";
-    var db = null;
-    var activeAppKey = "";
+    var statusDetail = "100% local en este dispositivo";
+    var client = null;
+    var currentUser = null;
+    var authBusy = false;
+    var lastSyncedAt = null;
+    var pendingPush = false;
     var sdkLoadingPromise = null;
+    var initPromise = null;
     var pushTimer = null;
     var onStatusChange = null;
+    var onAuthChange = null;
+    var authSubscriptionAttached = false;
+
+    function getConfig() {
+      var override = global.VEKTOR_SUPABASE_CONFIG;
+      if (override && override.url && override.publishableKey) {
+        return {
+          url: String(override.url).trim().replace(/\/+$/, ""),
+          publishableKey: String(override.publishableKey).trim()
+        };
+      }
+      return SUPABASE_DEFAULT_CONFIG;
+    }
+
+    function isConfigured() {
+      var cfg = getConfig();
+      return Boolean(cfg && cfg.url && cfg.publishableKey);
+    }
+
+    function getProjectHost() {
+      var cfg = getConfig();
+      try {
+        return new URL(cfg.url).host;
+      } catch (e) {
+        return cfg.url || "";
+      }
+    }
+
+    function hasStoredSessionHint() {
+      try {
+        var host = getProjectHost();
+        var ref = host.split(".")[0];
+        if (ref && localStorage.getItem("sb-" + ref + "-auth-token")) {
+          return true;
+        }
+      } catch (e) {
+        // Ignorar si localStorage no está accesible
+      }
+      return false;
+    }
 
     function setStatus(next, detail) {
       status = next;
       statusDetail = detail || "";
       if (typeof onStatusChange === "function") {
         onStatusChange(status, statusDetail);
+      }
+    }
+
+    function setAuthUser(user) {
+      var prevId = currentUser ? currentUser.id : null;
+      var nextId = user ? user.id : null;
+      currentUser = user || null;
+      if (prevId !== nextId && typeof onAuthChange === "function") {
+        onAuthChange(currentUser);
       }
     }
 
@@ -198,21 +257,22 @@
           resolve();
         };
         s.onerror = function () {
-          reject(new Error("No se pudo cargar " + src));
+          reject(new Error("No se pudo cargar el SDK de Supabase"));
         };
         document.head.appendChild(s);
       });
     }
 
     function ensureSdkLoaded() {
-      if (global.firebase && global.firebase.firestore) {
+      if (global.supabase && typeof global.supabase.createClient === "function") {
         return Promise.resolve();
       }
       if (sdkLoadingPromise) return sdkLoadingPromise;
-      var base = "https://www.gstatic.com/firebasejs/" + FIREBASE_SDK_VERSION + "/";
-      sdkLoadingPromise = loadScript(base + "firebase-app-compat.js")
+      sdkLoadingPromise = loadScript(SUPABASE_SDK_URL)
         .then(function () {
-          return loadScript(base + "firebase-firestore-compat.js");
+          if (!global.supabase || typeof global.supabase.createClient !== "function") {
+            throw new Error("SDK de Supabase no disponible");
+          }
         })
         .catch(function (err) {
           sdkLoadingPromise = null;
@@ -221,72 +281,81 @@
       return sdkLoadingPromise;
     }
 
-    function parseConfig(cfgText) {
-      if (!cfgText || !String(cfgText).trim()) return null;
-      var cleaned = String(cfgText).trim();
-      var start = cleaned.indexOf("{");
-      var end = cleaned.lastIndexOf("}");
-      if (start !== -1 && end !== -1 && end > start) {
-        cleaned = cleaned.slice(start, end + 1);
+    function formatAuthError(err) {
+      var msg = String((err && (err.message || err.error_description)) || "").trim();
+      var lower = msg.toLowerCase();
+      if (!msg) return "Error de autenticación con Supabase.";
+      if (lower.indexOf("invalid login credentials") !== -1) {
+        return "Correo o contraseña incorrectos.";
       }
-      // Permite pegar objeto JS ligeramente relajado (claves sin comillas o comillas simples)
-      try {
-        return JSON.parse(cleaned);
-      } catch (e1) {
-        try {
-          var normalized = cleaned
-            .replace(/,\s*}/g, "}")
-            .replace(/,\s*]/g, "]")
-            .replace(/(['"])?([a-zA-Z0-9_]+)(['"])?\s*:/g, '"$2":')
-            .replace(/'([^']*)'/g, '"$1"');
-          return JSON.parse(normalized);
-        } catch (e2) {
-          return null;
-        }
+      if (lower.indexOf("email not confirmed") !== -1) {
+        return "Confirma tu correo electrónico antes de iniciar sesión.";
       }
+      if (lower.indexOf("user already registered") !== -1) {
+        return "Este correo ya está registrado. Inicia sesión.";
+      }
+      if (lower.indexOf("password should be at least") !== -1 || lower.indexOf("weak password") !== -1) {
+        return "La contraseña debe tener al menos 6 caracteres.";
+      }
+      if (lower.indexOf("invalid email") !== -1 || lower.indexOf("unable to validate email") !== -1) {
+        return "Ingresa un correo electrónico válido.";
+      }
+      if (lower.indexOf("rate limit") !== -1 || lower.indexOf("too many requests") !== -1) {
+        return "Demasiados intentos. Espera un minuto y vuelve a probar.";
+      }
+      if (lower.indexOf("fetch") !== -1 || lower.indexOf("network") !== -1) {
+        return "Sin conexión con Supabase. Tus datos siguen guardados en local.";
+      }
+      return msg;
     }
 
-    function isConfigured(fbState) {
-      return Boolean(fbState && fbState.enabled && fbState.configJson && fbState.spaceId && fbState.spaceId.trim());
-    }
+    function init() {
+      if (!isConfigured()) {
+        setStatus("local", "100% local en este dispositivo");
+        return Promise.resolve(null);
+      }
+      if (client) return Promise.resolve(client);
+      if (initPromise) return initPromise;
 
-    function init(fbState) {
-      if (!isConfigured(fbState)) {
-        db = null;
-        activeAppKey = "";
-        setStatus("local", "100% local");
-        return Promise.resolve(false);
-      }
-      var cfg = parseConfig(fbState.configJson);
-      if (!cfg || !cfg.projectId || !cfg.apiKey) {
-        setStatus("error", "firebaseConfig inválido");
-        return Promise.resolve(false);
-      }
-      var key = cfg.projectId + "::" + fbState.spaceId.trim();
-      if (db && activeAppKey === key) {
-        return Promise.resolve(true);
-      }
-      setStatus("syncing", "Conectando a Firestore…");
-      return ensureSdkLoaded()
+      var cfg = getConfig();
+      initPromise = ensureSdkLoaded()
         .then(function () {
-          var appName = "vektor_sync_app";
-          var existing = global.firebase.apps.find(function (a) { return a.name === appName; });
-          var appInstance;
-          if (existing) {
-            appInstance = existing;
-          } else {
-            appInstance = global.firebase.initializeApp(cfg, appName);
+          client = global.supabase.createClient(cfg.url, cfg.publishableKey, {
+            auth: {
+              persistSession: true,
+              autoRefreshToken: true,
+              detectSessionInUrl: true
+            }
+          });
+          if (!authSubscriptionAttached) {
+            authSubscriptionAttached = true;
+            client.auth.onAuthStateChange(function (event, session) {
+              var nextUser = (session && session.user) || null;
+              setAuthUser(nextUser);
+              if (!nextUser) {
+                pendingPush = false;
+                setStatus("local", "100% local en este dispositivo");
+              }
+            });
           }
-          db = appInstance.firestore();
-          activeAppKey = key;
-          setStatus("synced", "Conectado");
-          return true;
+          return client.auth.getSession().then(function (res) {
+            var sess = res && res.data ? res.data.session : null;
+            setAuthUser(sess ? sess.user : null);
+            return client;
+          });
         })
         .catch(function (err) {
-          db = null;
-          setStatus(navigator.onLine ? "error" : "offline", err && err.message ? err.message : "Sin conexión");
-          return false;
+          initPromise = null;
+          client = null;
+          if (!navigator.onLine) {
+            setStatus(hasStoredSessionHint() ? "offline" : "local", hasStoredSessionHint() ? "Sin conexión · modo local" : "100% local en este dispositivo");
+          } else {
+            setStatus("error", (err && err.message) || "No se pudo iniciar Supabase");
+          }
+          return null;
         });
+
+      return initPromise;
     }
 
     function buildSyncPayload(fullState) {
@@ -305,38 +374,86 @@
       };
     }
 
+    function hasMeaningfulData(st) {
+      if (!st || typeof st !== "object") return false;
+      var hasNutrition = st.nutritionByDate && Object.keys(st.nutritionByDate).some(function (k) {
+        var d = st.nutritionByDate[k];
+        return d && ((Array.isArray(d.items) && d.items.length > 0) || Boolean(d.creatine));
+      });
+      return Boolean(
+        (Array.isArray(st.workouts) && st.workouts.length > 0) ||
+        (Array.isArray(st.bodyweight) && st.bodyweight.length > 0) ||
+        hasNutrition ||
+        (Array.isArray(st.lumbarLog) && st.lumbarLog.length > 0) ||
+        (Array.isArray(st.bikeRides) && st.bikeRides.length > 0)
+      );
+    }
+
     function pushNow(fullState) {
-      var fbState = fullState.firebase;
-      if (!isConfigured(fbState)) {
-        setStatus("local", "100% local");
+      if (!currentUser) {
+        if (!navigator.onLine && hasStoredSessionHint()) {
+          pendingPush = true;
+          setStatus("offline", "Sin red · pendiente");
+        } else {
+          setStatus("local", "100% local en este dispositivo");
+        }
         return Promise.resolve(false);
       }
       if (!navigator.onLine) {
+        pendingPush = true;
         setStatus("offline", "Sin red · pendiente");
         return Promise.resolve(false);
       }
-      return init(fbState).then(function (ok) {
-        if (!ok || !db) return false;
-        setStatus("syncing", "Guardando en nube…");
-        var spaceId = fbState.spaceId.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-        return db
-          .collection("vektor_spaces")
-          .doc(spaceId)
-          .set(buildSyncPayload(fullState), { merge: true })
-          .then(function () {
+      return init().then(function (sb) {
+        if (!sb || !currentUser) return false;
+        setStatus("syncing", "Guardando en Supabase…");
+        var clientTs = fullState.updatedAt || new Date().toISOString();
+        var payload = buildSyncPayload(fullState);
+        payload.updatedAt = clientTs;
+
+        return sb
+          .from(SUPABASE_STATE_TABLE)
+          .upsert(
+            {
+              user_id: currentUser.id,
+              schema_version: fullState.version || 1,
+              payload: payload,
+              client_updated_at: clientTs
+            },
+            { onConflict: "user_id" }
+          )
+          .then(function (res) {
+            if (res.error) {
+              pendingPush = true;
+              setStatus("error", res.error.message || "Error al guardar");
+              return false;
+            }
+            pendingPush = false;
+            lastSyncedAt = new Date().toISOString();
             setStatus("synced", "Sincronizado");
             return true;
           })
           .catch(function (err) {
-            setStatus("error", (err && err.code) || "Error al subir");
+            pendingPush = true;
+            setStatus(navigator.onLine ? "error" : "offline", (err && err.message) || "Error de red");
             return false;
           });
       });
     }
 
     function schedulePush(fullState) {
-      if (!isConfigured(fullState.firebase)) {
-        if (status !== "local") setStatus("local", "100% local");
+      if (!currentUser) {
+        if (!navigator.onLine && hasStoredSessionHint()) {
+          pendingPush = true;
+          setStatus("offline", "Sin red · pendiente");
+        } else if (status !== "local") {
+          setStatus("local", "100% local en este dispositivo");
+        }
+        return;
+      }
+      pendingPush = true;
+      if (!navigator.onLine) {
+        setStatus("offline", "Sin red · pendiente");
         return;
       }
       if (pushTimer) clearTimeout(pushTimer);
@@ -345,55 +462,220 @@
       }, 1500);
     }
 
-    function pullIfNewer(fullState, onRemoteMerged) {
-      var fbState = fullState.firebase;
-      if (!isConfigured(fbState)) {
-        setStatus("local", "100% local");
-        return Promise.resolve(false);
-      }
+    function syncWithRemote(fullState, onRemoteMerged) {
       if (!navigator.onLine) {
-        setStatus("offline", "Modo sin conexión");
-        return Promise.resolve(false);
+        if (currentUser || hasStoredSessionHint()) {
+          setStatus("offline", "Modo sin conexión");
+        } else {
+          setStatus("local", "100% local en este dispositivo");
+        }
+        return Promise.resolve({ ok: false, offline: true });
       }
-      return init(fbState).then(function (ok) {
-        if (!ok || !db) return false;
-        setStatus("syncing", "Revisando nube…");
-        var spaceId = fbState.spaceId.trim().replace(/[^a-zA-Z0-9_-]/g, "_");
-        return db
-          .collection("vektor_spaces")
-          .doc(spaceId)
-          .get()
-          .then(function (doc) {
-            if (!doc.exists) {
-              return pushNow(fullState);
+      return init().then(function (sb) {
+        if (!sb || !currentUser) {
+          setStatus("local", "100% local en este dispositivo");
+          return { ok: false, signedOut: true };
+        }
+        setStatus("syncing", "Sincronizando con Supabase…");
+        return sb
+          .from(SUPABASE_STATE_TABLE)
+          .select("schema_version, payload, client_updated_at, updated_at")
+          .eq("user_id", currentUser.id)
+          .maybeSingle()
+          .then(function (res) {
+            if (res.error) {
+              setStatus("error", res.error.message || "Error de lectura");
+              return { ok: false, error: res.error };
             }
-            var remote = doc.data();
-            var remoteTs = remote && remote.updatedAt ? Date.parse(remote.updatedAt) : 0;
-            var localTs = fullState.updatedAt ? Date.parse(fullState.updatedAt) : 0;
-            if (remoteTs > localTs) {
-              onRemoteMerged(remote);
-              setStatus("synced", "Actualizado desde nube");
-            } else {
-              setStatus("synced", "Sincronizado");
+            var row = res.data;
+            if (!row || !row.payload) {
+              return pushNow(fullState).then(function (pushed) {
+                return { ok: pushed, direction: "pushed" };
+              });
             }
-            return true;
+
+            var remote = row.payload;
+            var remoteIso = row.client_updated_at || remote.updatedAt || row.updated_at || new Date().toISOString();
+            var remoteTs = Date.parse(remoteIso) || 0;
+            var localTs = fullState.updatedAt ? (Date.parse(fullState.updatedAt) || 0) : 0;
+            var localHasData = hasMeaningfulData(fullState);
+            var remoteHasData = hasMeaningfulData(remote);
+
+            if (remoteTs > localTs || (!localHasData && remoteHasData)) {
+              if (typeof onRemoteMerged === "function") {
+                onRemoteMerged(remote, remoteIso);
+              }
+              pendingPush = false;
+              lastSyncedAt = new Date().toISOString();
+              setStatus("synced", "Actualizado desde Supabase");
+              return { ok: true, direction: "pulled" };
+            }
+            if (localTs > remoteTs || pendingPush) {
+              return pushNow(fullState).then(function (pushed) {
+                return { ok: pushed, direction: "pushed" };
+              });
+            }
+            lastSyncedAt = new Date().toISOString();
+            setStatus("synced", "Sincronizado");
+            return { ok: true, direction: "up_to_date" };
           })
           .catch(function (err) {
-            setStatus("error", (err && err.code) || "Error de lectura");
-            return false;
+            setStatus(navigator.onLine ? "error" : "offline", (err && err.message) || "Error de sincronización");
+            return { ok: false, error: err };
           });
+      });
+    }
+
+    function signIn(email, password, fullState, onRemoteMerged) {
+      if (!navigator.onLine) {
+        return Promise.resolve({ ok: false, message: "Necesitas conexión a internet para iniciar sesión." });
+      }
+      authBusy = true;
+      setStatus("syncing", "Iniciando sesión…");
+      return init().then(function (sb) {
+        if (!sb) {
+          authBusy = false;
+          return { ok: false, message: "No se pudo conectar con Supabase." };
+        }
+        return sb.auth.signInWithPassword({ email: email, password: password }).then(function (res) {
+          authBusy = false;
+          if (res.error) {
+            setStatus("local", "100% local en este dispositivo");
+            return { ok: false, message: formatAuthError(res.error) };
+          }
+          setAuthUser(res.data && res.data.user ? res.data.user : null);
+          return syncWithRemote(fullState, onRemoteMerged).then(function (syncRes) {
+            return {
+              ok: true,
+              direction: syncRes.direction || "synced",
+              message: syncRes.direction === "pulled"
+                ? "Sesión iniciada · datos restaurados desde Supabase."
+                : "Sesión iniciada y sincronizada con Supabase."
+            };
+          });
+        }).catch(function (err) {
+          authBusy = false;
+          setStatus("error", "Error al iniciar sesión");
+          return { ok: false, message: formatAuthError(err) };
+        });
+      });
+    }
+
+    function signUp(email, password, fullState, onRemoteMerged) {
+      if (!navigator.onLine) {
+        return Promise.resolve({ ok: false, message: "Necesitas conexión a internet para crear una cuenta." });
+      }
+      authBusy = true;
+      setStatus("syncing", "Creando cuenta…");
+      return init().then(function (sb) {
+        if (!sb) {
+          authBusy = false;
+          return { ok: false, message: "No se pudo conectar con Supabase." };
+        }
+        var opts = {};
+        if (global.location && (global.location.protocol === "http:" || global.location.protocol === "https:")) {
+          opts.emailRedirectTo = global.location.origin + global.location.pathname;
+        }
+        return sb.auth.signUp({ email: email, password: password, options: opts }).then(function (res) {
+          authBusy = false;
+          if (res.error) {
+            setStatus("local", "100% local en este dispositivo");
+            return { ok: false, message: formatAuthError(res.error) };
+          }
+          var session = res.data && res.data.session;
+          var user = res.data && res.data.user;
+          if (session && user) {
+            setAuthUser(user);
+            return syncWithRemote(fullState, onRemoteMerged).then(function () {
+              return { ok: true, needsConfirmation: false, message: "Cuenta creada y sincronizada con Supabase." };
+            });
+          }
+          setStatus("local", "Pendiente de confirmar correo");
+          return {
+            ok: true,
+            needsConfirmation: true,
+            message: "Cuenta creada. Revisa tu bandeja de entrada para confirmar tu correo y luego inicia sesión."
+          };
+        }).catch(function (err) {
+          authBusy = false;
+          setStatus("error", "Error al crear cuenta");
+          return { ok: false, message: formatAuthError(err) };
+        });
+      });
+    }
+
+    function signOut() {
+      if (pushTimer) {
+        clearTimeout(pushTimer);
+        pushTimer = null;
+      }
+      authBusy = true;
+      return init().then(function (sb) {
+        if (!sb) {
+          authBusy = false;
+          setAuthUser(null);
+          pendingPush = false;
+          setStatus("local", "100% local en este dispositivo");
+          return true;
+        }
+        return sb.auth.signOut().then(function () {
+          authBusy = false;
+          setAuthUser(null);
+          pendingPush = false;
+          lastSyncedAt = null;
+          setStatus("local", "100% local en este dispositivo");
+          return true;
+        }).catch(function () {
+          authBusy = false;
+          setAuthUser(null);
+          pendingPush = false;
+          setStatus("local", "100% local en este dispositivo");
+          return true;
+        });
+      });
+    }
+
+    function bootstrap(fullState, onRemoteMerged) {
+      if (!isConfigured()) return Promise.resolve(false);
+      if (!navigator.onLine) {
+        if (hasStoredSessionHint()) {
+          setStatus("offline", "Sin conexión · modo local");
+        } else {
+          setStatus("local", "100% local en este dispositivo");
+        }
+        return Promise.resolve(false);
+      }
+      var hasUrlAuthTokens = Boolean(
+        global.location &&
+        ((global.location.hash && global.location.hash.indexOf("access_token=") !== -1) ||
+          (global.location.search && global.location.search.indexOf("code=") !== -1))
+      );
+      if (!hasStoredSessionHint() && !hasUrlAuthTokens) {
+        setStatus("local", "100% local en este dispositivo");
+        return Promise.resolve(false);
+      }
+      return syncWithRemote(fullState, onRemoteMerged).then(function (res) {
+        return Boolean(res && res.ok);
       });
     }
 
     return {
       getStatus: function () { return { status: status, detail: statusDetail }; },
-      setListener: function (fn) { onStatusChange = fn; },
-      parseConfig: parseConfig,
+      getUser: function () { return currentUser; },
+      isBusy: function () { return authBusy; },
+      getLastSyncedAt: function () { return lastSyncedAt; },
+      getProjectHost: getProjectHost,
       isConfigured: isConfigured,
+      setListener: function (fn) { onStatusChange = fn; },
+      setAuthListener: function (fn) { onAuthChange = fn; },
       init: init,
+      bootstrap: bootstrap,
+      signIn: signIn,
+      signUp: signUp,
+      signOut: signOut,
       pushNow: pushNow,
       schedulePush: schedulePush,
-      pullIfNewer: pullIfNewer
+      syncWithRemote: syncWithRemote
     };
   })();
 
@@ -411,7 +693,9 @@
     modal: null, // { type, payload }
     toastTimer: null,
     timerInterval: null,
-    lastTimerRemaining: null
+    lastTimerRemaining: null,
+    authEmail: "",
+    authNotice: null // { type: "cyan"|"emerald"|"rose", text: "" }
   };
 
   function calcTargetsFromProfile(weightKg, phase) {
@@ -435,7 +719,7 @@
     var targets = calcTargetsFromProfile(72, "recomp");
     return {
       version: 1,
-      updatedAt: new Date().toISOString(),
+      updatedAt: null,
       activeTab: "train",
       theme: "dark",
       vacationMode: false,
@@ -456,11 +740,6 @@
         endTime: null,
         totalSec: 90,
         finishedNotified: false
-      },
-      firebase: {
-        enabled: false,
-        configJson: "",
-        spaceId: ""
       }
     };
   }
@@ -474,9 +753,9 @@
       if (!parsed || typeof parsed !== "object") return def;
 
       var merged = Object.assign({}, def, parsed);
+      delete merged.firebase;
       merged.profile = Object.assign({}, def.profile, parsed.profile || {});
       merged.profile.targets = Object.assign({}, def.profile.targets, (parsed.profile && parsed.profile.targets) || {});
-      merged.firebase = Object.assign({}, def.firebase, parsed.firebase || {});
       merged.timer = Object.assign({}, def.timer, parsed.timer || {});
       if (!Array.isArray(merged.foods) || merged.foods.length === 0) {
         merged.foods = def.foods;
@@ -492,15 +771,17 @@
     }
   }
 
-  function saveState(skipCloud) {
-    state.updatedAt = new Date().toISOString();
+  function saveState(skipCloud, preserveTimestamp) {
+    if (!preserveTimestamp) {
+      state.updatedAt = new Date().toISOString();
+    }
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch (e) {
       showToast("Almacenamiento local lleno; exporta un respaldo JSON.", "warn");
     }
     if (!skipCloud) {
-      FirebaseSync.schedulePush(state);
+      SupabaseSync.schedulePush(state);
     }
   }
 
@@ -983,9 +1264,9 @@
         }
         var def = createDefaultState();
         state = Object.assign({}, def, parsed);
+        delete state.firebase;
         state.profile = Object.assign({}, def.profile, parsed.profile || {});
         state.profile.targets = Object.assign({}, def.profile.targets, (parsed.profile && parsed.profile.targets) || {});
-        state.firebase = Object.assign({}, def.firebase, parsed.firebase || {});
         if (!Array.isArray(state.foods) || !state.foods.length) state.foods = def.foods;
         saveState(false);
         applyTheme();
@@ -1666,7 +1947,7 @@
      RENDERIZADO DE COMPONENTES Y PESTAÑAS
      ========================================================================= */
   function renderSyncPillHTML() {
-    var st = FirebaseSync.getStatus();
+    var st = SupabaseSync.getStatus();
     var map = {
       local: { label: "Local", cls: "is-local" },
       syncing: { label: "Sincronizando…", cls: "is-syncing" },
@@ -1685,6 +1966,13 @@
   function updateSyncPillOnly() {
     var holder = $("#vk-sync-pill-holder");
     if (holder) holder.innerHTML = renderSyncPillHTML();
+    var settingsPill = $("#vk-settings-sync-pill");
+    if (settingsPill) settingsPill.innerHTML = renderSyncPillHTML();
+    var settingsDetail = $("#vk-settings-sync-detail");
+    if (settingsDetail) {
+      var st = SupabaseSync.getStatus();
+      settingsDetail.textContent = st.detail || st.status;
+    }
   }
 
   function renderWeeklyRingSVG(done, target) {
@@ -2225,8 +2513,52 @@
   /* ---------- PESTAÑA 4: AJUSTES ---------- */
   function renderSettingsTab() {
     var t = state.profile.targets;
-    var fb = state.firebase || {};
-    var syncStatus = FirebaseSync.getStatus();
+    var syncStatus = SupabaseSync.getStatus();
+    var sbUser = SupabaseSync.getUser();
+    var sbBusy = SupabaseSync.isBusy();
+    var lastSynced = SupabaseSync.getLastSyncedAt();
+    var lastSyncedLabel = "";
+    if (lastSynced) {
+      try {
+        lastSyncedLabel = new Date(lastSynced).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      } catch (e) {
+        lastSyncedLabel = "";
+      }
+    }
+
+    var noticeHTML = "";
+    if (ui.authNotice && ui.authNotice.text) {
+      var noticeCls = ui.authNotice.type === "rose"
+        ? "vk-callout--rose"
+        : (ui.authNotice.type === "emerald" ? "vk-callout--emerald" : "vk-callout--cyan");
+      noticeHTML = '<div class="vk-callout ' + noticeCls + ' vk-mt-8">' + esc(ui.authNotice.text) + "</div>";
+    }
+
+    var supabaseBodyHTML = "";
+    if (sbUser) {
+      supabaseBodyHTML =
+        '<div class="vk-callout vk-callout--emerald vk-mt-8">' +
+        '<div>Conectado como <strong>' + esc(sbUser.email || sbUser.id) + "</strong></div>" +
+        '<div class="vk-muted" style="margin-top:4px">Estado: <strong id="vk-settings-sync-detail">' + esc(syncStatus.detail || syncStatus.status) + "</strong>" +
+        (lastSyncedLabel ? " · " + esc(lastSyncedLabel) : "") + "</div>" +
+        "</div>" +
+        noticeHTML +
+        '<div class="vk-btn-row vk-mt-12">' +
+        '<button type="button" class="vk-btn vk-btn--primary" data-action="supabase-sync-now"' + (sbBusy ? " disabled" : "") + '>Sincronizar ahora</button>' +
+        '<button type="button" class="vk-btn vk-btn--ghost" data-action="supabase-signout"' + (sbBusy ? " disabled" : "") + '>Cerrar sesión</button>' +
+        "</div>";
+    } else {
+      supabaseBodyHTML =
+        '<p class="vk-muted">Opcional. Inicia sesión para sincronizar tus entrenos y nutrición en la nube con RLS privado por cuenta. Sin iniciar sesión, Vektor funciona 100% local offline.</p>' +
+        '<label class="vk-field vk-mt-8"><span>Correo electrónico</span><input type="email" id="vk-sb-email" autocomplete="email" inputmode="email" placeholder="tu@correo.com" value="' + esc(ui.authEmail || "") + '" /></label>' +
+        '<label class="vk-field vk-mt-8"><span>Contraseña</span><input type="password" id="vk-sb-password" autocomplete="current-password" placeholder="Mínimo 6 caracteres" /></label>' +
+        noticeHTML +
+        '<div class="vk-muted vk-mt-8">Estado actual: <strong id="vk-settings-sync-detail">' + esc(syncStatus.detail || syncStatus.status) + "</strong> · Proyecto: <code>" + esc(SupabaseSync.getProjectHost()) + "</code></div>" +
+        '<div class="vk-btn-row vk-mt-12">' +
+        '<button type="button" class="vk-btn vk-btn--primary" data-action="supabase-signin"' + (sbBusy ? " disabled" : "") + '>' + (sbBusy ? "Conectando…" : "Iniciar sesión") + "</button>" +
+        '<button type="button" class="vk-btn vk-btn--ghost" data-action="supabase-signup"' + (sbBusy ? " disabled" : "") + '>Crear cuenta</button>' +
+        "</div>";
+    }
 
     return (
       '<div class="vk-page">' +
@@ -2276,17 +2608,10 @@
       "</div>" +
       "</section>" +
 
-      // Firebase Firestore opcional
+      // Supabase Auth + Sync opcional
       '<section class="vk-card">' +
-      '<div class="vk-section-head"><h3>Sincronización Firebase Firestore</h3>' + renderSyncPillHTML() + "</div>" +
-      '<p class="vk-muted">Opcional (capa gratuita). Si lo dejas vacío, Vektor funciona 100% local offline sin errores.</p>' +
-      '<label class="vk-field vk-mt-8"><span>ID de espacio personal</span><input type="text" id="vk-fb-space" placeholder="ej. mi-vektor-personal" value="' + esc(fb.spaceId || "") + '" /></label>' +
-      '<label class="vk-field vk-mt-8"><span>Objeto JSON firebaseConfig</span><textarea id="vk-fb-config" rows="4" placeholder=\'{"apiKey":"...","authDomain":"...","projectId":"..."}\'>' + esc(fb.configJson || "") + "</textarea></label>" +
-      '<div class="vk-muted vk-mt-8">Estado actual: <strong>' + esc(syncStatus.detail || syncStatus.status) + "</strong></div>" +
-      '<div class="vk-btn-row vk-mt-12">' +
-      '<button type="button" class="vk-btn vk-btn--primary" data-action="save-firebase">Guardar y sincronizar</button>' +
-      (fb.enabled ? '<button type="button" class="vk-btn vk-btn--ghost" data-action="disconnect-firebase">Pasar a Local</button>' : "") +
-      "</div>" +
+      '<div class="vk-section-head"><h3>Sincronización Supabase</h3><span id="vk-settings-sync-pill">' + renderSyncPillHTML() + "</span></div>" +
+      supabaseBodyHTML +
       "</section>" +
 
       // Zona de reinicio seguro
@@ -3050,32 +3375,71 @@
     if (action === "export-csv-workouts") { exportWorkoutsCSV(); return; }
     if (action === "export-csv-nutrition") { exportNutritionCSV(); return; }
 
-    if (action === "save-firebase") {
-      var spId = ($("#vk-fb-space") && $("#vk-fb-space").value.trim()) || "";
-      var cfgRaw = ($("#vk-fb-config") && $("#vk-fb-config").value.trim()) || "";
-      if (!spId || !cfgRaw) {
-        showToast("Completa el ID de espacio y el JSON de firebaseConfig.", "warn");
-        return;
-      }
-      if (!FirebaseSync.parseConfig(cfgRaw)) {
-        showToast("El JSON de firebaseConfig no es válido.", "rose");
-        return;
-      }
-      state.firebase = { enabled: true, spaceId: spId, configJson: cfgRaw };
-      saveState(true);
-      FirebaseSync.pushNow(state).then(function (ok) {
+    if (action === "supabase-signin" || action === "supabase-signup") {
+      var emailEl = $("#vk-sb-email");
+      var passEl = $("#vk-sb-password");
+      var email = (emailEl && emailEl.value.trim()) || ui.authEmail || "";
+      var password = (passEl && passEl.value) || "";
+      ui.authEmail = email;
+      if (!email || email.indexOf("@") === -1) {
+        ui.authNotice = { type: "rose", text: "Ingresa un correo electrónico válido." };
         render();
-        showToast(ok ? "Conectado y sincronizado con Firestore." : "Guardado local · Revisa reglas/red de Firestore.", ok ? "emerald" : "warn");
+        return;
+      }
+      if (!password || password.length < 6) {
+        ui.authNotice = { type: "rose", text: "La contraseña debe tener al menos 6 caracteres." };
+        render();
+        return;
+      }
+      ui.authNotice = null;
+      var authFn = action === "supabase-signup" ? SupabaseSync.signUp : SupabaseSync.signIn;
+      render();
+      authFn(email, password, state, function (remote, remoteIso) {
+        applyRemoteSnapshot(remote, remoteIso);
+      }).then(function (res) {
+        if (res && res.ok) {
+          ui.authNotice = res.needsConfirmation
+            ? { type: "cyan", text: res.message }
+            : { type: "emerald", text: res.message };
+          showToast(res.message, res.needsConfirmation ? "cyan" : "emerald");
+        } else {
+          ui.authNotice = { type: "rose", text: (res && res.message) || "No se pudo completar la autenticación." };
+          showToast(ui.authNotice.text, "rose");
+        }
+        render();
       });
       return;
     }
 
-    if (action === "disconnect-firebase") {
-      state.firebase.enabled = false;
-      saveState(true);
-      FirebaseSync.init(state.firebase);
-      render();
-      showToast("Sincronización desactivada · Modo 100% Local.", "info");
+    if (action === "supabase-sync-now") {
+      ui.authNotice = null;
+      SupabaseSync.syncWithRemote(state, function (remote, remoteIso) {
+        applyRemoteSnapshot(remote, remoteIso);
+      }).then(function (res) {
+        if (res && res.ok) {
+          var msg = res.direction === "pulled"
+            ? "Datos actualizados desde Supabase."
+            : (res.direction === "pushed" ? "Cambios guardados en Supabase." : "Todo está sincronizado.");
+          ui.authNotice = { type: "emerald", text: msg };
+          showToast(msg, "emerald");
+        } else {
+          var errMsg = (res && res.offline)
+            ? "Sin conexión · se sincronizará al recuperar red."
+            : "No se pudo sincronizar con Supabase.";
+          ui.authNotice = { type: "rose", text: errMsg };
+          showToast(errMsg, "warn");
+        }
+        render();
+      });
+      return;
+    }
+
+    if (action === "supabase-signout") {
+      ui.authNotice = null;
+      SupabaseSync.signOut().then(function () {
+        render();
+        showToast("Sesión cerrada · Modo 100% Local.", "info");
+      });
       return;
     }
 
@@ -3084,12 +3448,31 @@
         localStorage.removeItem(STORAGE_KEY);
         state = createDefaultState();
         applyTheme();
-        saveState(true);
+        saveState(true, true);
         render();
         showToast("Datos locales reiniciados.", "info");
       }
       return;
     }
+  }
+
+  function applyRemoteSnapshot(remote, remoteIso) {
+    if (!remote || typeof remote !== "object") return;
+    var def = createDefaultState();
+    state = Object.assign({}, def, state, remote);
+    delete state.firebase;
+    state.profile = Object.assign({}, def.profile, remote.profile || state.profile || {});
+    state.profile.targets = Object.assign({}, def.profile.targets, (remote.profile && remote.profile.targets) || {});
+    if (!Array.isArray(state.foods) || !state.foods.length) state.foods = def.foods;
+    if (!Array.isArray(state.workouts)) state.workouts = [];
+    if (!Array.isArray(state.bodyweight)) state.bodyweight = [];
+    if (!state.nutritionByDate || typeof state.nutritionByDate !== "object") state.nutritionByDate = {};
+    if (!Array.isArray(state.lumbarLog)) state.lumbarLog = [];
+    if (!Array.isArray(state.bikeRides)) state.bikeRides = [];
+    if (remoteIso) state.updatedAt = remoteIso;
+    saveState(true, true);
+    applyTheme();
+    render();
   }
 
   function addFoodItemToDate(dateStr, item) {
@@ -3159,6 +3542,11 @@
   function handleInput(ev) {
     var el = ev.target;
 
+    if (el.id === "vk-sb-email") {
+      ui.authEmail = el.value;
+      return;
+    }
+
     // Inputs del borrador de bicicleta
     var bikeField = el.getAttribute("data-bike-field");
     if (bikeField) {
@@ -3223,6 +3611,16 @@
     }
   }
 
+  function handleKeydown(ev) {
+    if (ev.key === "Enter" && ev.target && (ev.target.id === "vk-sb-password" || ev.target.id === "vk-sb-email")) {
+      var btn = $('[data-action="supabase-signin"]');
+      if (btn && !btn.disabled) {
+        ev.preventDefault();
+        btn.click();
+      }
+    }
+  }
+
   /* =========================================================================
      INICIALIZACIÓN DE LA APLICACIÓN
      ========================================================================= */
@@ -3238,13 +3636,21 @@
     state = loadState();
     applyTheme();
 
-    FirebaseSync.setListener(function () {
+    SupabaseSync.setListener(function () {
       updateSyncPillOnly();
+    });
+    SupabaseSync.setAuthListener(function () {
+      if (state.activeTab === "settings") {
+        render();
+      } else {
+        updateSyncPillOnly();
+      }
     });
 
     document.addEventListener("click", handleClick);
     document.addEventListener("change", handleChange);
     document.addEventListener("input", handleInput);
+    document.addEventListener("keydown", handleKeydown);
 
     // Sincronización precisa del temporizador al volver de pantalla bloqueada en iOS
     document.addEventListener("visibilitychange", function () {
@@ -3258,8 +3664,11 @@
       updateTimerUI();
     });
     global.addEventListener("online", function () {
-      if (FirebaseSync.isConfigured(state.firebase)) {
-        FirebaseSync.pushNow(state);
+      if (SupabaseSync.isConfigured()) {
+        SupabaseSync.syncWithRemote(state, function (remote, remoteIso) {
+          applyRemoteSnapshot(remote, remoteIso);
+          showToast("Datos actualizados desde Supabase.", "cyan");
+        });
       }
     });
 
@@ -3267,15 +3676,11 @@
     ensureTimerLoop();
     tickTimer();
 
-    // Si Firebase está configurado, revisar en segundo plano sin bloquear el arranque offline
-    if (FirebaseSync.isConfigured(state.firebase)) {
-      FirebaseSync.pullIfNewer(state, function (remote) {
-        var def = createDefaultState();
-        state = Object.assign({}, def, state, remote);
-        saveState(true);
-        applyTheme();
-        render();
-        showToast("Datos actualizados desde Firestore.", "cyan");
+    // Restaurar sesión Supabase en segundo plano si existe, sin bloquear el arranque offline
+    if (SupabaseSync.isConfigured()) {
+      SupabaseSync.bootstrap(state, function (remote, remoteIso) {
+        applyRemoteSnapshot(remote, remoteIso);
+        showToast("Datos actualizados desde Supabase.", "cyan");
       });
     }
   }
@@ -3283,6 +3688,7 @@
   global.VEKTOR_APP = {
     init: initApp,
     getState: function () { return state; },
+    supabaseSync: SupabaseSync,
     parseGeminiFoodText: parseGeminiFoodText,
     calcLipidShieldScore: calcLipidShieldScore,
     computeEpley1RM: computeEpley1RM,
