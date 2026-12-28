@@ -488,20 +488,32 @@
               return { ok: false, error: res.error };
             }
             var row = res.data;
+            var localHasData = hasMeaningfulData(fullState);
             if (!row || !row.payload) {
-              return pushNow(fullState).then(function (pushed) {
-                return { ok: pushed, direction: "pushed" };
-              });
+              if (localHasData) {
+                return pushNow(fullState).then(function (pushed) {
+                  return { ok: pushed, direction: "pushed" };
+                });
+              }
+              lastSyncedAt = new Date().toISOString();
+              setStatus("synced", "Conectado (sin datos aún)");
+              return { ok: true, direction: "up_to_date" };
             }
 
             var remote = row.payload;
             var remoteIso = row.client_updated_at || remote.updatedAt || row.updated_at || new Date().toISOString();
             var remoteTs = Date.parse(remoteIso) || 0;
             var localTs = fullState.updatedAt ? (Date.parse(fullState.updatedAt) || 0) : 0;
-            var localHasData = hasMeaningfulData(fullState);
             var remoteHasData = hasMeaningfulData(remote);
 
-            if (remoteTs > localTs || (!localHasData && remoteHasData)) {
+            // Nunca sobrescribir datos locales reales con un estado remoto vacío
+            if (localHasData && !remoteHasData) {
+              return pushNow(fullState).then(function (pushed) {
+                return { ok: pushed, direction: "pushed" };
+              });
+            }
+
+            if ((!localHasData && remoteHasData) || (remoteHasData && remoteTs > localTs)) {
               if (typeof onRemoteMerged === "function") {
                 onRemoteMerged(remote, remoteIso);
               }
@@ -510,7 +522,7 @@
               setStatus("synced", "Actualizado desde Supabase");
               return { ok: true, direction: "pulled" };
             }
-            if (localTs > remoteTs || pendingPush) {
+            if (localHasData && (localTs > remoteTs || pendingPush)) {
               return pushNow(fullState).then(function (pushed) {
                 return { ok: pushed, direction: "pushed" };
               });
@@ -3458,6 +3470,13 @@
 
   function applyRemoteSnapshot(remote, remoteIso) {
     if (!remote || typeof remote !== "object") return;
+    try {
+      if (state && ((state.workouts && state.workouts.length) || (state.bodyweight && state.bodyweight.length) || (state.lumbarLog && state.lumbarLog.length) || (state.bikeRides && state.bikeRides.length) || (state.nutritionByDate && Object.keys(state.nutritionByDate).length))) {
+        localStorage.setItem(STORAGE_KEY + "_backup_pre_sync", JSON.stringify(state));
+      }
+    } catch (e) {
+      // Ignorar si localStorage está lleno
+    }
     var def = createDefaultState();
     state = Object.assign({}, def, state, remote);
     delete state.firebase;
